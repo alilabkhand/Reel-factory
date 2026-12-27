@@ -48,7 +48,6 @@ jobs:
           git checkout -B "$BRANCH" "origin/$BRANCH"
 
           python3 - <<'PY'
-          import os
           import pathlib
           import shutil
           import subprocess
@@ -58,10 +57,6 @@ jobs:
           root = pathlib.Path(".").resolve()
           candidates = []
           for p in list(root.glob("*.zip")) + (list((root / "jobs").glob("*.zip")) if (root / "jobs").is_dir() else []):
-              if p.name.startswith("reel-factory") and p.parent == root:
-                  # Ignore full repo template zip only if already initialized
-                  if (root / "build_reel.py").exists() and (root / ".github" / "workflows" / "reel-factory.yml").exists():
-                      pass
               if p.is_file():
                   candidates.append(p)
 
@@ -88,16 +83,25 @@ jobs:
               base_dir = zpath.parent
               try:
                   with zipfile.ZipFile(zpath, "r") as zf:
+                      all_parts = []
                       for info in zf.infolist():
                           if info.is_dir():
                               continue
                           raw_name = info.filename.replace("\\", "/")
                           parts = [pt for pt in raw_name.split("/") if pt and pt != "."]
-                          if not parts or ".." in parts:
-                              print(f"Skipping unsafe entry: {raw_name}")
+                          if parts and ".." not in parts:
+                              all_parts.append((info, parts))
+
+                      # Strip single wrapping top-level folder if present
+                      top_dirs = {p[0] for _, p in all_parts if len(p) > 1}
+                      strip_top = len(top_dirs) == 1 and all(len(p) > 1 for _, p in all_parts)
+
+                      for info, parts in all_parts:
+                          if strip_top:
+                              parts = parts[1:]
+                          if not parts:
                               continue
                           rel = pathlib.Path(*parts)
-                          # Never overwrite .git or .github/workflows
                           lower_parts = [pt.lower() for pt in parts]
                           if lower_parts[0] == ".git":
                               continue
@@ -178,6 +182,19 @@ jobs:
           JOB_NAME: ${{ inputs.job_name }}
           USE_WHISPER: ${{ inputs.use_whisper }}
         run: |
+          set -euo pipefail
+          if [ ! -f "build_reel.py" ]; then
+            FOUND=$(find . -maxdepth 3 -name "build_reel.py" | head -n 1 || true)
+            if [ -n "${FOUND}" ]; then
+              FOUND_DIR=$(dirname "${FOUND}")
+              echo "Moving files from ${FOUND_DIR} to repo root..."
+              cp -rf "${FOUND_DIR}"/* ./
+            else
+              echo "Error: build_reel.py not found in repository!"
+              ls -la
+              exit 1
+            fi
+          fi
           ARGS=()
           if [ -n "${JOB_NAME}" ]; then
             ARGS+=(--job "${JOB_NAME}")
