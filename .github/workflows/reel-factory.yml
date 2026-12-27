@@ -1,0 +1,199 @@
+name: reel-factory
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      job_name:
+        description: "نام پوشه پروژه داخل jobs/ (خالی = daryayar-shamal)"
+        required: false
+        default: ""
+        type: string
+      use_whisper:
+        description: "فعال‌سازی faster-whisper برای زمان‌بندی دقیق ویس دلخواه (کندتر)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reel-factory-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-reel:
+    name: Build 9:16 Stop-Motion Reel
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[auto-unzip]'))
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Auto-unzip uploaded archives safely
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
+
+          root = pathlib.Path(".").resolve()
+          candidates = []
+          for p in list(root.glob("*.zip")) + (list((root / "jobs").glob("*.zip")) if (root / "jobs").is_dir() else []):
+              if p.name.startswith("reel-factory") and p.parent == root:
+                  # Ignore full repo template zip only if already initialized
+                  if (root / "build_reel.py").exists() and (root / ".github" / "workflows" / "reel-factory.yml").exists():
+                      pass
+              if p.is_file():
+                  candidates.append(p)
+
+          if not candidates:
+              print("No zip archives to extract.")
+              sys.exit(0)
+
+          def commit_ts(path: pathlib.Path) -> int:
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", str(path.relative_to(root))],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+                  return int(out) if out else 0
+              except Exception:
+                  return int(path.stat().st_mtime)
+
+          candidates.sort(key=commit_ts, reverse=True)
+          changed = False
+
+          for zpath in candidates:
+              print(f"Processing archive: {zpath.relative_to(root)}")
+              base_dir = zpath.parent
+              try:
+                  with zipfile.ZipFile(zpath, "r") as zf:
+                      for info in zf.infolist():
+                          if info.is_dir():
+                              continue
+                          raw_name = info.filename.replace("\\", "/")
+                          parts = [pt for pt in raw_name.split("/") if pt and pt != "."]
+                          if not parts or ".." in parts:
+                              print(f"Skipping unsafe entry: {raw_name}")
+                              continue
+                          rel = pathlib.Path(*parts)
+                          # Never overwrite .git or .github/workflows
+                          lower_parts = [pt.lower() for pt in parts]
+                          if lower_parts[0] == ".git":
+                              continue
+                          if len(lower_parts) >= 2 and lower_parts[0] == ".github" and lower_parts[1] == "workflows":
+                              print(f"Protected workflow file skipped: {rel}")
+                              continue
+                          dest = (base_dir / rel).resolve()
+                          if not str(dest).startswith(str(root)):
+                              continue
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                          changed = True
+              except zipfile.BadZipFile:
+                  print(f"Warning: {zpath.name} is not a valid zip file.")
+                  continue
+
+              zpath.unlink(missing_ok=True)
+              changed = True
+
+          if changed:
+              print("Archive extraction completed.")
+          PY
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "chore: extract uploaded zip assets [auto-unzip]" || true
+            git pull --rebase origin "$BRANCH" || true
+            git push origin "HEAD:$BRANCH" || true
+          else
+            echo "No repository changes after auto-unzip check."
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Ensure Persian font (Vazirmatn-Bold)
+        shell: bash
+        run: |
+          mkdir -p fonts
+          if [ ! -f "fonts/Vazirmatn-Bold.ttf" ]; then
+            echo "Downloading Vazirmatn-Bold.ttf..."
+            curl -fsSL -o fonts/Vazirmatn-Bold.ttf \
+              "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf" || \
+            curl -fsSL -o fonts/Vazirmatn-Bold.ttf \
+              "https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Bold.ttf"
+          fi
+          if [ ! -f "fonts/Vazirmatn-Regular.ttf" ]; then
+            curl -fsSL -o fonts/Vazirmatn-Regular.ttf \
+              "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Regular.ttf" || true
+          fi
+          ls -lh fonts/
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q pillow arabic-reshaper python-bidi edge-tts
+          if [ "${{ inputs.use_whisper }}" = "true" ]; then
+            echo "Installing faster-whisper..."
+            python3 -m pip install -q faster-whisper
+          fi
+
+      - name: Build Instagram Reel (9:16 MP4 + SRT)
+        shell: bash
+        env:
+          JOB_NAME: ${{ inputs.job_name }}
+          USE_WHISPER: ${{ inputs.use_whisper }}
+        run: |
+          ARGS=()
+          if [ -n "${JOB_NAME}" ]; then
+            ARGS+=(--job "${JOB_NAME}")
+          fi
+          if [ "${USE_WHISPER}" = "true" ]; then
+            ARGS+=(--use-whisper)
+          fi
+          python3 build_reel.py "${ARGS[@]}"
+          ls -lh dist/
+
+      - name: Upload Reel MP4 and SRT artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-output-${{ inputs.job_name || 'latest' }}
+          path: |
+            dist/*.mp4
+            dist/*.srt
+          retention-days: 14
+          if-no-files-found: error
